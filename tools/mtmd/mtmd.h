@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 #include <map>
@@ -146,6 +147,17 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
                                             const struct llama_model * text_model,
                                             const struct mtmd_context_params ctx_params);
 
+// same as mtmd_init_from_file, but loads the projector GGUF from an
+// already-open FILE* starting at its current position
+// the FILE* is owned by the caller and is never closed by mtmd; all reads
+// happen during this call, so it can be closed as soon as this returns
+// projectors that read parts of their file again after loading (yue2,
+// voxcpm2 and tiny-voca audio generation) are not supported
+// return nullptr on failure
+MTMD_API mtmd_context * mtmd_init_from_file_ptr(FILE * file,
+                                                const struct llama_model * text_model,
+                                                const struct mtmd_context_params ctx_params);
+
 MTMD_API void mtmd_free(mtmd_context * ctx);
 
 // whether we need to set non-causal mask before llama_decode
@@ -181,6 +193,24 @@ MTMD_API struct mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx
 
 // get the current marker string
 MTMD_API const char * mtmd_get_marker(const mtmd_context * ctx);
+
+// memory the projector holds in one backend buffer type
+struct mtmd_memory_breakdown {
+    const char * buft_name;     // ggml_backend_buft_name(), valid while the backend is loaded
+    size_t       model_bytes;   // weight buffers
+    size_t       compute_bytes; // compute buffers of the encoder scheduler, plus the encoders' graph metadata on the CPU row
+};
+
+// fill `out` with up to `n_max` rows, one per buffer type, summed over the vision, audio and audio generation encoders
+// sizes are what is allocated now, so compute buffers grow after encoding a larger input
+// covers what the context owns, except the layers the yue2, voxcpm2 and tiny-voca generators load as llama models:
+// the state of an mtmd_audio_stream or mtmd_gen_state is not included either
+// reads the scheduler's buffers, which an encode may reallocate: do not call it while another
+// thread encodes, decodes or generates with the same context
+// returns the number of rows available, which may exceed n_max; pass out = NULL, n_max = 0 to count them
+MTMD_API size_t mtmd_get_memory_breakdown(const mtmd_context * ctx,
+                                          struct mtmd_memory_breakdown * out,
+                                          size_t n_max);
 
 // mtmd_bitmap
 //

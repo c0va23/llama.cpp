@@ -908,10 +908,13 @@ struct mtmd_context {
 
     // TODO @ngxson : add timings
 
+    // when `mmproj_file` is non-null the projector GGUF is loaded from that
+    // already-open FILE* (owned by the caller), otherwise from `mmproj_fname`
     mtmd_context(const char * mmproj_fname,
                    const llama_model * text_model,
                    const mtmd_context_params & ctx_params,
-                   bool no_alloc = false) :
+                   bool no_alloc = false,
+                   FILE * mmproj_file = nullptr) :
         print_timings   (ctx_params.print_timings),
         n_threads       (ctx_params.n_threads),
         media_marker    (ctx_params.media_marker),
@@ -959,11 +962,22 @@ struct mtmd_context {
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
-        models = mtmd_model_load(mmproj_fname, model_params, buft);
+        models = mmproj_file
+            ? mtmd_model_load_from_file_ptr(mmproj_file, model_params, buft)
+            : mtmd_model_load(mmproj_fname, model_params, buft);
 
         // soprano and pocket-tts without voice cloning have no encoder
         if (!models.v && !models.a && !models.gen_a) {
-            throw std::runtime_error(mtmd_format("Failed to load mmproj model from %s\n", mmproj_fname));
+            throw std::runtime_error(mtmd_format("Failed to load mmproj model from %s\n",
+                mmproj_file ? "FILE*" : mmproj_fname));
+        }
+
+        // these load more layers from the file by name after the projector itself
+        if (mmproj_file && models.gen_a && !no_alloc &&
+                (models.gen_a->proj_type == PROJECTOR_TYPE_YUE2_GEN ||
+                 models.gen_a->proj_type == PROJECTOR_TYPE_VOXCPM2_GEN ||
+                 models.gen_a->proj_type == PROJECTOR_TYPE_TINY_VOCA)) {
+            throw std::runtime_error("this audio generation projector cannot be loaded from a FILE*");
         }
 
         int max_nodes = 0;
@@ -1711,6 +1725,18 @@ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct mtmd_context_params ctx_params) {
     try {
         return new mtmd_context(mmproj_fname, text_model, ctx_params);
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return nullptr;
+    }
+}
+
+mtmd_context * mtmd_init_from_file_ptr(FILE * file,
+        const struct llama_model * text_model,
+        const struct mtmd_context_params ctx_params) {
+    try {
+        return new mtmd_context(/* mmproj_fname */ nullptr, text_model, ctx_params,
+                                /* no_alloc */ false, /* mmproj_file */ file);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return nullptr;
@@ -5162,6 +5188,47 @@ mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx,
 
 const char * mtmd_get_marker(const mtmd_context * ctx) {
     return ctx->media_marker.c_str();
+}
+
+size_t mtmd_get_memory_breakdown(const mtmd_context * ctx, mtmd_memory_breakdown * out, size_t n_max) {
+    struct buft_memory {
+        size_t model   = 0;
+        size_t compute = 0;
+    };
+    std::map<ggml_backend_buffer_type_t, buft_memory> total;
+
+    for (const mtmd_model * model : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
+        if (model && model->buf) {
+            total[ggml_backend_buffer_get_type(model->buf.get())].model += ggml_backend_buffer_get_size(model->buf.get());
+        }
+    }
+
+    // the encoders share one scheduler, which grows its buffers when a larger input needs more,
+    // so read them now rather than the sizes recorded at reserve time
+    const mtmd_backends & backends = *ctx->backends;
+    for (size_t i = 0; i < backends.ptrs.size(); ++i) {
+        total[backends.bufts[i]].compute += ggml_backend_sched_get_buffer_size(backends.sched.get(), backends.ptrs[i]);
+    }
+
+    // each encoder's graph metadata arena is a host allocation of its own, a few MiB at max_nodes
+    const ggml_backend_buffer_type_t cpu_buft = ggml_backend_get_default_buffer_type(backends.backend_cpu);
+    for (const mtmd_subcontext * sctx : { ctx->ctx_v.get(), ctx->ctx_a.get(), ctx->ctx_gen_a.get() }) {
+        if (sctx) {
+            total[cpu_buft].compute += sctx->buf_compute_meta.capacity();
+        }
+    }
+
+    size_t n_rows = 0;
+    for (const auto & [buft, memory] : total) {
+        if (memory.model == 0 && memory.compute == 0) {
+            continue;
+        }
+        if (out && n_rows < n_max) {
+            out[n_rows] = { ggml_backend_buft_name(buft), memory.model, memory.compute };
+        }
+        n_rows++;
+    }
+    return n_rows;
 }
 
 //
