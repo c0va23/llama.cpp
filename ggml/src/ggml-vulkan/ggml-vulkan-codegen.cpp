@@ -1371,7 +1371,8 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             if (plan) {
                 return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
             }
-            return { ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_VEC && scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+            // A batch split into passes needs more than the one anchor pipeline.
+            return { ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_VEC && node->ne[1] <= mul_mat_vec_max_cols && scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
         case GGML_OP_MUL_MAT_ID:
             if (plan) {
                 return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
@@ -1600,7 +1601,7 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
     vk_pipeline anchor;
     if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
         bool quantize_y;
-        anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
+        anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, node->op == GGML_OP_MUL_MAT ? node->src[1]->ne[1] : 1, quantize_y);
     } else {
         bool partials_fit;
         if (ggml_vk_add_rms_partials(ctx, cgraph, node_idx, ep.n_nodes, &ep, partials_fit) && partials_fit) {

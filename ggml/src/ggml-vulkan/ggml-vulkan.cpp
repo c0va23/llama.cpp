@@ -1906,6 +1906,10 @@ static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
     return device->coopmat2 && !device->disable_narrow_mul_mat ? 4u : mul_mat_vec_max_cols;
 }
 
+static uint32_t ggml_vk_mul_mat_vec_max_batch(const vk_device & device) {
+    return std::max(ggml_vk_mul_mat_vec_max_cols(device), device->mul_mat_vec_split_max_cols);
+}
+
 static uint32_t ggml_vk_gated_delta_net_shmem_size(uint32_t v, bool coopmat2, bool replay = false) {
     const uint32_t C = 16;
     const uint32_t LDP = GGML_VK_GDN_CM_LDP;
@@ -5576,6 +5580,23 @@ static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_i
     return driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6;
 }
 
+// On Mali the matrix kernels cost about as much for a batch of 9 as for one several times wider
+// (2.8 s on a Mali-G78, where 8 columns through mul_mat_vec take 0.45 s). The crossover differs
+// per GPU, so the bound comes from the device name, with a conservative one for other Malis.
+static uint32_t ggml_vk_mul_mat_vec_split_max_cols(const vk_device& device) {
+    if (device->vendor_id != VK_VENDOR_ID_ARM) {
+        return 0;
+    }
+    const std::string device_name = device->properties.deviceName.data();
+    if (device_name.find("Mali-G78") != std::string::npos) {
+        return mul_mat_vec_split_max_cols_mali_g78;
+    }
+    if (device_name.find("Mali-G715") != std::string::npos) {
+        return mul_mat_vec_split_max_cols_mali_g715;
+    }
+    return mul_mat_vec_split_max_cols_mali_other;
+}
+
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -6708,6 +6729,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         } else if (getenv("GGML_VK_FORCE_MMVQ")) {
             device->mmvq_mode = 1;
         }
+
+        device->mul_mat_vec_split_max_cols = ggml_vk_mul_mat_vec_split_max_cols(device);
 
         // publish the device only when it is fully built
         vk_instance.devices[idx] = device;
@@ -8999,7 +9022,7 @@ static ggml_type ggml_vk_mat_vec_y_type(const ggml_tensor * b, bool indexed) {
     return widen ? GGML_TYPE_F32 : b->type;
 }
 
-vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y) {
+vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, uint32_t num_cols, bool & quantize_y) {
     const bool indexed = dst->op == GGML_OP_MUL_MAT_ID;
     const ggml_tensor * a = dst->src[swap_inputs ? 1 : 0];
     const ggml_tensor * b = dst->src[swap_inputs ? 0 : 1];
@@ -9007,7 +9030,7 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
 
     auto get_pipeline = [&](ggml_type b_type) {
         return indexed ? ggml_vk_get_dequantize_mul_mat_vec_id(ctx, a->type, b_type, dst->type, m, a->ne[0]) :
-                         ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b_type, dst->type, b->ne[1], m, a->ne[0]);
+                         ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b_type, dst->type, num_cols, m, a->ne[0]);
     };
     const bool b_bf16 = b->type == GGML_TYPE_BF16;
     vk_pipeline pipeline;
@@ -9063,8 +9086,19 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     const bool x_non_contig = !ggml_vk_dim01_contiguous(src0);
 
+    // A batch wider than mul_mat_vec_max_cols runs as passes of that many columns plus one for the rest.
+    const uint32_t pass_cols = std::min<uint32_t>(ne11, mul_mat_vec_max_cols);
+    const uint32_t full_passes = ne11 / pass_cols;
+    const uint32_t tail_cols = ne11 % pass_cols;
+
     bool quantize_y;
-    vk_pipeline dmmv = ggml_vk_mat_vec_pipeline(ctx, dst, swap_inputs, quantize_y);
+    vk_pipeline dmmv = ggml_vk_mat_vec_pipeline(ctx, dst, swap_inputs, pass_cols, quantize_y);
+    vk_pipeline dmmv_tail = nullptr;
+    if (tail_cols > 0) {
+        bool quantize_y_tail;
+        dmmv_tail = ggml_vk_mat_vec_pipeline(ctx, dst, swap_inputs, tail_cols, quantize_y_tail);
+        GGML_ASSERT(quantize_y_tail == quantize_y);
+    }
     const ggml_type y_kernel_type = ggml_vk_mat_vec_y_type(src1, false);
     const bool y_needs_copy = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
 
@@ -9088,6 +9122,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     GGML_ASSERT(!qx_needs_dequant || to_fp16_vk_0 != nullptr);  // NOLINT
     GGML_ASSERT(!y_needs_copy || to_fp16_vk_1 != nullptr);  // NOLINT
     GGML_ASSERT(dmmv != nullptr);
+    GGML_ASSERT(tail_cols == 0 || dmmv_tail != nullptr);
 
     const uint64_t x_ne = ggml_nelements(src0);
     const uint64_t y_ne = ggml_nelements(src1);
@@ -9202,12 +9237,17 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     vk_subbuffer d_F0 = d_D;
     vk_subbuffer d_F1 = d_D;
     if (ctx->epilogue) {
-        GGML_ASSERT(!swap_inputs);
+        GGML_ASSERT(!swap_inputs && ne11 == pass_cols);
         GGML_ASSERT(ctx->epilogue->anchor_pipeline == dmmv.get());
         dmmv = ctx->epilogue->pipeline;
     } else {
         if (vk_pipeline recompiled = ggml_vk_codegen_recompiled_pipeline(ctx->device, dmmv)) {
             dmmv = recompiled;
+        }
+        if (dmmv_tail != nullptr) {
+            if (vk_pipeline recompiled = ggml_vk_codegen_recompiled_pipeline(ctx->device, dmmv_tail)) {
+                dmmv_tail = recompiled;
+            }
         }
         if (ctx->num_additional_fused_ops > 0) {
             const ggml_tensor * add = cgraph->nodes[node_idx + 1];
@@ -9235,19 +9275,14 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         }
     }
 
-    ggml_pipeline_request_descriptor_sets(ctx, dmmv, CEIL_DIV(ne12 * ne13, ctx->device->properties.limits.maxComputeWorkGroupCount[1]));
-
-    uint32_t base_work_group_y = 0;
-    while (base_work_group_y < ne12 * ne13) {
-
-        uint32_t groups_y = std::min((uint32_t)(ne12 * ne13) - base_work_group_y, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+    auto dispatch = [&](vk_pipeline& pipeline, uint32_t base_work_group_y, uint32_t groups_y) {
         const vk_mat_vec_push_constants pc = {
             (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
             stride_batch_x, stride_batch_y, stride_batch_d,
             fusion_flags, base_work_group_y,
             (uint32_t)ne02, (uint32_t)ne12, (uint32_t)r2, (uint32_t)r3,
         };
-        ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
                                   {
                                     d_X,
                                     d_Y,
@@ -9256,7 +9291,30 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
                                     d_F1,
                                   },
                                   pc, { groups_x, groups_y, groups_z });
-        base_work_group_y += groups_y;
+    };
+
+    if (ne11 > pass_cols) {
+        // With batch_n the shader's batch index steps B and D by one column and leaves A in place
+        // (stride_batch_x is 0), so base_work_group_y selects the first column of a pass.
+        ggml_pipeline_request_descriptor_sets(ctx, dmmv, full_passes);
+        if (dmmv_tail != nullptr) {
+            ggml_pipeline_request_descriptor_sets(ctx, dmmv_tail, 1);
+        }
+        for (uint32_t pass = 0; pass < full_passes; ++pass) {
+            dispatch(dmmv, pass * pass_cols, 1);
+        }
+        if (dmmv_tail != nullptr) {
+            dispatch(dmmv_tail, full_passes * pass_cols, 1);
+        }
+    } else {
+        ggml_pipeline_request_descriptor_sets(ctx, dmmv, CEIL_DIV(ne12 * ne13, ctx->device->properties.limits.maxComputeWorkGroupCount[1]));
+
+        uint32_t base_work_group_y = 0;
+        while (base_work_group_y < ne12 * ne13) {
+            uint32_t groups_y = std::min((uint32_t)(ne12 * ne13) - base_work_group_y, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+            dispatch(dmmv, base_work_group_y, groups_y);
+            base_work_group_y += groups_y;
+        }
     }
 
     if (x_non_contig) {
@@ -9861,7 +9919,7 @@ static bool ggml_vk_use_mul_mat_vec(const vk_device & device, const ggml_tensor 
     const ggml_tensor * src1 = dst->src[1];
 
     // Multiple columns require a single batch.
-    if (dst->ne[1] != 1 && (dst->ne[1] > ggml_vk_mul_mat_vec_max_cols(device) || src1->ne[2] != 1 || src1->ne[3] != 1)) {
+    if (dst->ne[1] != 1 && (dst->ne[1] > ggml_vk_mul_mat_vec_max_batch(device) || src1->ne[2] != 1 || src1->ne[3] != 1)) {
         return false;
     }
 
@@ -9939,8 +9997,8 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const 
         get_misalign_bytes(ctx, src0) == 0 && get_misalign_bytes(ctx, src1) == 0 && get_misalign_bytes(ctx, dst) == 0) {
         return VK_MUL_MAT_VEC_TRANSPOSED;
     }
-    // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
-    // when ne12 and ne13 are one.
+    // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to
+    // mul_mat_vec_max_cols, or the device's split bound in several passes) when ne12 and ne13 are one.
     if (ggml_vk_use_mul_mat_vec(ctx->device, dst, ctx->num_additional_fused_ops == 0)) {
         return VK_MUL_MAT_VEC;
     }
@@ -10899,7 +10957,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     const bool x_non_contig = !ggml_vk_dim01_contiguous(src0);
 
     bool quantize_y;
-    vk_pipeline dmmv = ggml_vk_mat_vec_pipeline(ctx, dst, false, quantize_y);
+    vk_pipeline dmmv = ggml_vk_mat_vec_pipeline(ctx, dst, false, 1, quantize_y);
     const ggml_type y_kernel_type = ggml_vk_mat_vec_y_type(src1, true);
     const bool y_needs_copy = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
 
@@ -21346,6 +21404,10 @@ bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& 
     case VK_VENDOR_ID_QUALCOMM:
         // Only allow Adreno GPUs with hardware matrix cores (Gen 6+).
         return arch == vk_device_architecture::QUALCOMM_ADRENO;
+    case VK_VENDOR_ID_ARM:
+        // Mali reports KHR_coopmat (e.g. G715), but its matrix kernels run large batches
+        // several times slower than the plain ones.
+        return false;
     default:
         return true;
     }
